@@ -1,0 +1,679 @@
+{
+  "name": "Article Agent · خلاصه، ترجمه، تأیید، انتشار",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "article-agent/submit",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "1367fac4-6e1f-5bba-9a3b-d92412c81504",
+      "name": "Webhook · Article in",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "article-agent-submit",
+      "notes": "نقطهٔ ورود. بدنهٔ درخواست: { title, content, source_url, image_url, category }",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/* =============================================================================\n * گام ۱ — اعتبارسنجی ورودی و بارگذاری تنظیمات\n *\n * همهٔ تنظیمات پروژه در همین بلوک CONFIG جمع شده است تا کارفرما بتواند بدون\n * دست‌زدن به منطق فلو، فقط این چند خط را ویرایش کند.\n * این تنظیمات در حافظهٔ پایدار فلو (workflow static data) ذخیره می‌شود و\n * گام‌های بعدی همان را می‌خوانند؛ پس تنها منبع حقیقت اینجاست.\n * ========================================================================== */\n\nconst CONFIG = {\n  // --- مدل زبانی -----------------------------------------------------------\n  // آدرس و نام مدل. کلید API در Credential ذخیره می‌شود، نه اینجا.\n  llmBaseUrl: 'https://openrouter.ai/api/v1',\n  llmModel: 'google/gemini-2.0-flash-001',\n  llmMaxChars: 12000, // سقف طول مقاله؛ بالاتر از این باید chunking اضافه شود\n\n  // --- ایمیل ---------------------------------------------------------------\n  adminEmail: 'you@example.com', // ایمیل کارفرما برای دریافت درخواست تأیید\n  fromEmail: 'agent@example.com',\n\n  // --- سایت ----------------------------------------------------------------\n  publicBaseUrl: 'https://n8n.example.com', // آدرس عمومی n8n، برای ساخت لینک تأیید\n  siteUrl: 'https://example.com',\n  wpPostsEndpoint: '/wp-json/wp/v2/posts',\n  publishStatus: 'publish', // publish | draft — اگر می‌خواهید بعد از تأیید هم پیش‌نویس بماند: draft\n  multilingualPlugin: 'none', // none | polylang | wpml\n\n  // --- محافظت از وب‌هوک ------------------------------------------------------\n  // اگر این مقدار پر شود، هر درخواست ثبت مقاله باید هدر x-agent-key با همان\n  // مقدار داشته باشد. بدون آن، هر کسی که آدرس وب‌هوک را بداند می‌تواند برای\n  // کارفرما ایمیل تأیید بفرستد و هزینهٔ مدل ایجاد کند.\n  // پیش‌فرض خالی = محافظت خاموش. قبل از تحویل نهایی حتماً پرش کنید.\n  submitApiKey: '',\n\n  // --- چرخهٔ تأیید ---------------------------------------------------------\n  tokenTtlHours: 72,\n  draftRetentionDays: 30,\n  // true = لینک ایمیل اول صفحهٔ تأیید را باز می‌کند و انتشار با کلیک دوم انجام\n  // می‌شود (ضد اسکنرهای امنیتی ایمیل). false = یک‌کلیکی، برای وقتی که\n  // کارفرما سرعت را به این محافظت ترجیح می‌دهد.\n  requireConfirmationPage: true,\n\n  // --- زبان‌ها --------------------------------------------------------------\n  languages: ['fa', 'en', 'ar'],\n  slugLanguageSuffix: { fa: '', en: '-en', ar: '-ar' },\n};\n\nconst staticData = $getWorkflowStaticData('global');\nstaticData.config = CONFIG;\n\nconst out = [];\n\nfor (const item of $input.all()) {\n  const payload = item.json || {};\n  const body = payload.body || payload;\n\n  const content = String(body.content || body.article || '').trim();\n  const sourceUrl = String(body.source_url || body.url || '').trim();\n  const titleHint = String(body.title || '').trim();\n  const imageUrl = String(body.image_url || body.featured_image || '').trim();\n  const category = String(body.category || '').trim();\n\n  if (CONFIG.submitApiKey) {\n    const headers = payload.headers || {};\n    const provided = String(headers['x-agent-key'] || headers['X-Agent-Key'] || '');\n    if (provided !== CONFIG.submitApiKey) {\n      throw new Error('دسترسی رد شد: هدر x-agent-key نامعتبر یا غایب است.');\n    }\n  }\n\n  if (!content && !sourceUrl) {\n    throw new Error('ورودی نامعتبر: یکی از فیلدهای content یا source_url الزامی است.');\n  }\n\n  // در نسخهٔ پایه، متن مقاله باید مستقیماً فرستاده شود. استخراج خودکار متن از\n  // لینک، گام جداگانه‌ای است که در نسخهٔ کامل اضافه می‌شود.\n  if (!content) {\n    throw new Error(\n      'دریافت خودکار متن از لینک در نسخهٔ پایه فعال نیست. لطفاً متن مقاله را در فیلد content بفرستید. ' +\n        '(گام «استخراج متن از URL» به‌عنوان قابلیت جداگانه قابل افزودن است.)'\n    );\n  }\n\n  if (content.length > CONFIG.llmMaxChars) {\n    throw new Error(\n      'متن مقاله ' +\n        content.length +\n        ' کاراکتر است و از سقف ' +\n        CONFIG.llmMaxChars +\n        ' کاراکتر بیشتر است. برای مقاله‌های بلند باید گام «تکه‌تکه کردن» (chunking) فعال شود.'\n    );\n  }\n\n  out.push({\n    json: {\n      config: CONFIG,\n      request_id: 'req_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),\n      received_at: new Date().toISOString(),\n      article: {\n        title: titleHint,\n        content,\n        source_url: sourceUrl,\n        image_url: imageUrl,\n        category,\n      },\n    },\n  });\n}\n\nreturn out;\n"
+      },
+      "id": "d35ae214-51d3-50c9-9ccf-388c11afc68f",
+      "name": "Code · Validate input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "notes": "اعتبارسنجی ورودی + تعریف همهٔ تنظیمات پروژه (بلوک CONFIG در بالای کد)",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/* =============================================================================\n * گام ۲ — ساخت پرامپت مدل زبانی\n *\n * خروجی مدل باید یک شیء JSON با کلیدهای ثابت باشد تا گام‌های بعدی بتوانند\n * بدون حدس‌زدن روی آن کار کنند.\n * ========================================================================== */\n\n// نکته: config باید در خروجی این گام هم پاس داده شود، چون گرهٔ HTTP بعدی\n// در عبارت خود به $json.config تکیه می‌کند. اگر اینجا حذف شود، اجرای واقعی\n// در n8n با خطای «Cannot read properties of undefined» متوقف می‌شود.\nconst input = $input.first().json;\nconst article = input.article;\n\nconst system = [\n  'You are the editorial engine of a multilingual news website.',\n  'You receive one article, usually written in Persian.',\n  'You summarize it and you translate it into English and Arabic.',\n  '',\n  'Hard rules:',\n  '- Keep every proper noun, number, date, quotation and attribution factually identical to the source.',\n  '- Never add facts that are not present in the source. Never editorialize or add opinion.',\n  '- body_* must be clean semantic HTML using only <p>, <h2>, <h3>, <ul>, <ol>, <li>, <strong>, <em> and <blockquote>.',\n  '  Do not emit <html>, <head>, <body>, <script>, <style>, class attributes or inline style attributes.',\n  '- summary_* is 2 to 3 plain-text sentences with no HTML.',\n  '- title_* is a real headline of at most 70 characters, not a label or a category name.',\n  '- title_fa, summary_fa and body_fa are the Persian version: if the source is already Persian, keep its wording and only clean it up.',\n  '- slug is Latin, lowercase, hyphen-separated, transliterated from the English title, at most 60 characters.',\n  '- tags is an array of 3 to 6 short English keyword strings.',\n  '- reading_minutes is an integer. detected_language is a short ISO-ish code such as \"fa\".',\n  '',\n  'Answer with a single JSON object and nothing else. Exactly these keys:',\n  '{\"title_fa\",\"summary_fa\",\"body_fa\",\"title_en\",\"summary_en\",\"body_en\",\"title_ar\",\"summary_ar\",\"body_ar\",\"slug\",\"tags\",\"reading_minutes\",\"detected_language\"}',\n].join('\\n');\n\nconst user = [\n  'ARTICLE TITLE (may be empty): ' + (article.title || ''),\n  'SOURCE URL (may be empty): ' + (article.source_url || ''),\n  'CATEGORY HINT (may be empty): ' + (article.category || ''),\n  '',\n  'ARTICLE:',\n  '\"\"\"',\n  article.content,\n  '\"\"\"',\n].join('\\n');\n\nreturn [{ json: { config: input.config, article: article, prompt: { system, user } } }];\n"
+      },
+      "id": "ffd4ef07-179c-5b9a-8290-517414e2f5d3",
+      "name": "Code · Build prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ],
+      "notes": "ساخت پرامپت خلاصه‌سازی و ترجمه با قالب JSON ثابت",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.config.llmBaseUrl + '/chat/completions' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: $json.config.llmModel, temperature: 0.2, response_format: { type: 'json_object' }, messages: [ { role: 'system', content: $json.prompt.system }, { role: 'user', content: $json.prompt.user } ] }) }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "080cf56f-ea82-547f-80eb-88d49d705d5c",
+      "name": "HTTP · LLM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "notes": "فراخوانی مدل با سه تلاش. کلید API در Credential از نوع Header Auth نگه داشته می‌شود.",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/* =============================================================================\n * گام ۳ — خواندن، پاک‌سازی و اعتبارسنجی پاسخ مدل\n *\n * دو کار مهم اینجا انجام می‌شود:\n *\n * ۱) اعتبارسنجی: اگر مدل JSON معتبر برنگرداند یا فیلدی را جا بیندازد، با پیام\n *    روشن متوقف می‌شویم؛ بهتر از انتشار مقالهٔ ناقص روی سایت است.\n *\n * ۲) پاک‌سازی: خروجی مدل هرگز نباید خام روی سایت کارفرما برود. مدل روی متنی\n *    کار می‌کند که ممکن است از بیرون کنترل شود (متن مقالهٔ منبع)، پس فرض\n *    «مدل فقط <p> تولید می‌کند» امن نیست. اینجا یک فهرست سفید از تگ‌ها اعمال\n *    می‌شود و هر تگ/ویژگی دیگر حذف می‌گردد.\n * ========================================================================== */\n\nconst response = $input.first().json;\nconst raw = response && response.choices && response.choices[0] && response.choices[0].message\n  ? response.choices[0].message.content\n  : null;\n\nif (!raw) {\n  throw new Error('پاسخ مدل قابل خواندن نبود: ' + JSON.stringify(response).slice(0, 500));\n}\n\nlet draft;\ntry {\n  draft = JSON.parse(raw);\n} catch (parseError) {\n  // بعضی مدل‌ها JSON را داخل بلوک ```json برمی‌گردانند؛ آخرین تلاش برای نجات پاسخ.\n  const match = String(raw).match(/\\{[\\s\\S]*\\}/);\n  if (!match) {\n    throw new Error('مدل JSON برنگرداند. پاسخ خام: ' + String(raw).slice(0, 300));\n  }\n  draft = JSON.parse(match[0]);\n}\n\n/* -----------------------------------------------------------------------------\n * پاک‌سازی\n * -------------------------------------------------------------------------- */\n\n// تنها تگ‌هایی که اجازهٔ انتشار دارند.\nconst ALLOWED_TAGS = ['p', 'h2', 'h3', 'ul', 'ol', 'li', 'strong', 'em', 'blockquote', 'br'];\n\n// کاراکترهای کنترلی و «بازنویسی جهت متن» (bidi override). کاراکتر دوم اجازه\n// می‌دهد متنی در ایمیل یا صفحهٔ سایت، برعکسِ ظاهرش خوانده شود.\n// نکته: نیم‌فاصلهٔ فارسی (U+200C) عمداً حفظ می‌شود.\nconst CONTROL_CHARS = /[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F]/g;\nconst BIDI_OVERRIDES = /[\\u202A-\\u202E\\u2066-\\u2069]/g;\nconst ZERO_WIDTH = /\\u200B/g;\n\nfunction stripUnsafeChars(value, collapseWhitespace) {\n  let text = String(value == null ? '' : value)\n    .replace(CONTROL_CHARS, '')\n    .replace(BIDI_OVERRIDES, '')\n    .replace(ZERO_WIDTH, '');\n  if (collapseWhitespace) {\n    text = text.replace(/[ \\t]+/g, ' ');\n  }\n  return text.trim();\n}\n\nfunction escapeText(value) {\n  // موجودیت‌های شناخته‌شده (&amp; &nbsp; &#8230;) را دست نمی‌زنیم.\n  return String(value)\n    .replace(/&(?!(?:[a-zA-Z][a-zA-Z0-9]{1,31}|#\\d{1,7}|#x[0-9a-fA-F]{1,6});)/g, '&amp;')\n    .replace(/</g, '&lt;')\n    .replace(/>/g, '&gt;');\n}\n\n/**\n * فهرست سفید تگ‌ها.\n * بلوک‌های خطرناک با محتوایشان حذف می‌شوند، هر تگ دیگری بدون استثنا برداشته\n * می‌شود (فقط متنش می‌ماند) و همهٔ ویژگی‌ها حذف می‌شوند تا onerror و\n * style و javascript: راه ورود نداشته باشند.\n */\nfunction sanitizeHtml(value) {\n  const cleaned = stripUnsafeChars(value, false)\n    .replace(\n      /<(script|style|iframe|object|embed|form|svg|math|template|link|meta|base)\\b[\\s\\S]*?<\\/\\1\\s*>/gi,\n      ''\n    )\n    .replace(/<!--[\\s\\S]*?-->/g, '');\n\n  const parts = cleaned.split(/(<\\/?[a-zA-Z][^>]*>)/g);\n  const out = [];\n\n  for (const part of parts) {\n    if (!part) continue;\n\n    const tag = /^<(\\/?)([a-zA-Z][a-zA-Z0-9]*)[^>]*>$/.exec(part);\n    if (tag) {\n      const name = tag[2].toLowerCase();\n      if (ALLOWED_TAGS.indexOf(name) === -1) continue; // تگ حذف، متن داخلش می‌ماند\n      out.push(tag[1] ? '</' + name + '>' : '<' + name + '>');\n      continue;\n    }\n\n    out.push(escapeText(part));\n  }\n\n  return out.join('').trim();\n}\n\n/* -----------------------------------------------------------------------------\n * اعمال پاک‌سازی روی همهٔ فیلدهای متنی\n * -------------------------------------------------------------------------- */\n\nconst TITLE_FIELDS = ['title_fa', 'title_en', 'title_ar'];\nconst SUMMARY_FIELDS = ['summary_fa', 'summary_en', 'summary_ar'];\nconst BODY_FIELDS = ['body_fa', 'body_en', 'body_ar'];\n\nfor (const field of TITLE_FIELDS) {\n  draft[field] = stripUnsafeChars(draft[field], true);\n}\nfor (const field of SUMMARY_FIELDS) {\n  draft[field] = stripUnsafeChars(draft[field], true);\n}\nfor (const field of BODY_FIELDS) {\n  draft[field] = sanitizeHtml(draft[field]);\n}\ndraft.slug = stripUnsafeChars(draft.slug, true)\n  .toLowerCase()\n  .replace(/[^a-z0-9-]/g, '')\n  .replace(/-+/g, '-');\n\nif (Array.isArray(draft.tags)) {\n  draft.tags = draft.tags\n    .map(function (tag) {\n      return stripUnsafeChars(tag, true);\n    })\n    .filter(function (tag) {\n      return tag.length > 0;\n    })\n    .slice(0, 6);\n} else {\n  draft.tags = [];\n}\n\n/* -----------------------------------------------------------------------------\n * اعتبارسنجی\n * -------------------------------------------------------------------------- */\n\n// slug عمداً در فهرست الزامی نیست: اگر مدل نامک فارسی برگرداند پس از پاک‌سازی\n// خالی می‌شود، و گام ۶ در آن حالت نامک لاتین را از عنوان انگلیسی می‌سازد.\n// الزام‌کردنش باعث می‌شد مقالهٔ کاملاً سالم به‌خاطر نامک رد شود.\nconst required = [\n  'title_fa', 'summary_fa', 'body_fa',\n  'title_en', 'summary_en', 'body_en',\n  'title_ar', 'summary_ar', 'body_ar',\n];\n\nconst missing = required.filter(function (key) {\n  return !draft[key] || String(draft[key]).trim() === '';\n});\n\nif (missing.length) {\n  throw new Error('فیلدهای ناقص در پاسخ مدل (پس از پاک‌سازی): ' + missing.join(', '));\n}\n\nreturn [\n  {\n    json: {\n      draft: draft,\n      usage: response.usage || {},\n      model: response.model || '',\n    },\n  },\n];\n"
+      },
+      "id": "bde39546-707c-578f-a777-e5bfbd9a27d5",
+      "name": "Code · Parse LLM",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        0
+      ],
+      "notes": "خواندن JSON مدل و توقف با پیام روشن در صورت ناقص بودن پاسخ",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/* =============================================================================\n * گام ۴ — ساخت توکن تأیید و ایمیل درخواست انتشار\n *\n * چرا لینک و نه «پاسخ ایمیل با بله»؟\n * پارس کردن متن آزادِ پاسخ ایمیل شکننده است (پاسخ خودکار مرخصی، «باشه ولی...»،\n * نقل‌قول‌های تودرتو). لینک یک‌بارمصرف رفتار قطعی دارد. پارس پاسخ ایمیل\n * می‌تواند به‌عنوان کانال دوم و اختیاری اضافه شود.\n * ========================================================================== */\n\nconst staticData = $getWorkflowStaticData('global');\nconst CONFIG = staticData.config;\n\nif (!CONFIG) {\n  throw new Error('تنظیمات پیدا نشد. اجرای فلو باید از وب‌هوک «Article in» شروع شود.');\n}\n\nconst parsed = $input.first().json;\nconst draft = parsed.draft;\n\nfunction randomToken(length) {\n  // بدون require('crypto') نوشته شده تا فلو با تنظیمات امنیتی پیش‌فرض n8n هم کار کند\n  // (n8n به‌صورت پیش‌فرض ماژول‌های داخلی Node را در Code node مسدود می‌کند).\n  const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';\n  let token = '';\n  for (let i = 0; i < length; i++) {\n    token += chars[Math.floor(Math.random() * chars.length)];\n  }\n  return token;\n}\n\nconst token = randomToken(40);\nconst now = Date.now();\nconst expiresAt = now + CONFIG.tokenTtlHours * 3600 * 1000;\n\nstaticData.drafts = staticData.drafts || {};\n\n// پاک‌سازی پیش‌نویس‌های قدیمی تا حافظهٔ فلو بی‌نهایت رشد نکند.\n// در نسخهٔ سنگین‌تر، این مخزن به Redis یا Postgres منتقل می‌شود.\nconst retentionMs = CONFIG.draftRetentionDays * 24 * 3600 * 1000;\nObject.keys(staticData.drafts).forEach(function (key) {\n  const rec = staticData.drafts[key];\n  if (rec && now - rec.createdAt > retentionMs) {\n    delete staticData.drafts[key];\n  }\n});\n\nstaticData.drafts[token] = {\n  token: token,\n  createdAt: now,\n  expiresAt: expiresAt,\n  status: 'pending',\n  model: parsed.model,\n  usage: parsed.usage,\n  draft: draft,\n};\n\nconst base = String(CONFIG.publicBaseUrl).replace(/\\/$/, '');\n\n// لینک ایمیل به‌صورت پیش‌فرض صفحهٔ تأیید را باز می‌کند، نه انتشار را؛ چون\n// اسکنرهای امنیتی ایمیل هر لینک GET را خودشان باز می‌کنند. با\n// requireConfirmationPage: false لینک مستقیم همان لحظه منتشر می‌کند.\nconst decisionPath =\n  CONFIG.requireConfirmationPage === false\n    ? '/webhook/article-agent/confirm'\n    : '/webhook/article-agent/decision';\n\nconst decisionUrl = function (action) {\n  return base + decisionPath + '?token=' + token + '&action=' + action;\n};\n\nconst approvalUrl = decisionUrl('approve');\nconst rejectionUrl = decisionUrl('reject');\n\nfunction escapeHtml(value) {\n  return String(value)\n    .replace(/&/g, '&amp;')\n    .replace(/</g, '&lt;')\n    .replace(/>/g, '&gt;');\n}\n\n// اعداد لاتین در متن فارسی ناهمخوان دیده می‌شوند؛ عدد را با رقم فارسی نشان می‌دهیم.\nfunction faDigits(value) {\n  const digits = '۰۱۲۳۴۵۶۷۸۹';\n  return String(value).replace(/[0-9]/g, function (digit) {\n    return digits[Number(digit)];\n  });\n}\n\nfunction button(url, label, background) {\n  return (\n    '<a href=\"' + url + '\" style=\"display:inline-block;padding:12px 22px;margin:0 6px 8px 0;' +\n    'border-radius:6px;background:' + background + ';color:#ffffff;text-decoration:none;' +\n    'font-weight:bold;font-family:Tahoma,Arial,sans-serif;\">' + label + '</a>'\n  );\n}\n\nconst subject = 'تأیید انتشار مقاله: ' + draft.title_fa;\n\nconst html = [\n  '<div dir=\"rtl\" style=\"font-family:Tahoma,Arial,sans-serif;line-height:1.9;color:#222222;max-width:640px;\">',\n  '<h2 style=\"margin:0 0 6px;\">پیش‌نویس مقاله آمادهٔ تأیید است</h2>',\n  '<p style=\"color:#666666;margin:0 0 18px;\">عنوان فارسی: <strong>' + escapeHtml(draft.title_fa) + '</strong></p>',\n  '<p style=\"margin:0 0 10px;\"><strong>خلاصه:</strong><br>' + escapeHtml(draft.summary_fa) + '</p>',\n  '<p style=\"margin:0 0 18px;color:#666666;\">',\n  'عنوان انگلیسی: ' + escapeHtml(draft.title_en) + '<br>',\n  'عنوان عربی: ' + escapeHtml(draft.title_ar),\n  '</p>',\n  '<p style=\"margin:26px 0 10px;\">',\n  button(approvalUrl, 'تأیید و انتشار روی سایت', '#1f9d55'),\n  button(rejectionUrl, 'رد این مقاله', '#c53030'),\n  '</p>',\n  '<p style=\"color:#888888;font-size:13px;\">این لینک تا ' + faDigits(CONFIG.tokenTtlHours) + ' ساعت معتبر است و فقط یک‌بار اثر می‌کند. ' +\n    (CONFIG.requireConfirmationPage === false\n      ? ''\n      : 'پس از کلیک، یک صفحهٔ تأیید باز می‌شود و انتشار فقط با کلیک دوم انجام می‌شود. ') +\n    'برای ویرایش متن، ابتدا «رد» را بزنید و نسخهٔ اصلاح‌شده را دوباره بفرستید.</p>',\n  '<p style=\"color:#bbbbbb;font-size:12px;\">شناسهٔ پیش‌نویس: ' + token + '</p>',\n  '</div>',\n].join('\\n');\n\nreturn [\n  {\n    json: {\n      config: CONFIG,\n      token: token,\n      expiresAt: expiresAt,\n      approveUrl: approvalUrl,\n      rejectUrl: rejectionUrl,\n      subject: subject,\n      html: html,\n    },\n  },\n];\n"
+      },
+      "id": "04fed1a6-c4bd-5eca-8d81-3f3d43264e82",
+      "name": "Code · Build approval email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        0
+      ],
+      "notes": "ساخت توکن یک‌بارمصرف، ذخیرهٔ پیش‌نویس و ساخت ایمیل تأیید",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $json.config.fromEmail }}",
+        "toEmail": "={{ $json.config.adminEmail }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "html",
+        "html": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "3ecf4477-25e3-5b83-b7e9-2a98bd52ad1f",
+      "name": "Email · Send approval request",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1320,
+        -40
+      ],
+      "notes": "ایمیل درخواست تأیید با دو دکمهٔ «تأیید و انتشار» و «رد»",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: true, status: 'awaiting_approval', token: $('Code · Build approval email').first().json.token, expires_at: $('Code · Build approval email').first().json.expiresAt } }}",
+        "options": {}
+      },
+      "id": "a98a4e04-d171-5880-b09f-1d1d39d80135",
+      "name": "Webhook · Response (submit)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1540,
+        0
+      ],
+      "notes": "پاسخ به فرستندهٔ مقاله: پیش‌نویس ساخته شد و در انتظار تأیید است",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "article-agent/decision",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "a3643fc7-dfed-5407-a5f2-39281ce50e96",
+      "name": "Webhook · Decision",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        320
+      ],
+      "webhookId": "article-agent-decision",
+      "notes": "لینک داخل ایمیل. این آدرس فقط صفحهٔ تأیید را نشان می‌دهد و هیچ وضعیتی را عوض نمی‌کند.",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/* =============================================================================\n * گام ۵-الف — صفحهٔ تأیید دو مرحله‌ای\n *\n * چرا این صفحه وجود دارد:\n * لینک داخل ایمیل یک درخواست GET است، و اسکنرهای امنیتی ایمیل (مثل\n * Microsoft Defender Safe Links یا پیش‌نمایش لینک برخی کلاینت‌ها) هر لینک را\n * خودشان باز می‌کنند. اگر همان لینک مقاله را منتشر کند، مقاله می‌تواند\n * «بدون کلیک کارفرما» منتشر شود — دقیقاً خلاف خواستهٔ اصلی پروژه.\n *\n * راه‌حل: لینک ایمیل فقط این صفحه را نشان می‌دهد و هیچ وضعیتی را عوض نمی‌کند.\n * انتشار فقط با کلیک روی دکمهٔ همین صفحه انجام می‌شود که به وب‌هوک\n * /webhook/article-agent/confirm می‌رود. اسکنر، دکمه را نمی‌زند.\n *\n * (اگر کارفرما یک‌کلیکی بودن را ترجیح داد، با requireConfirmationPage: false\n * در تنظیمات، لینک ایمیل مستقیم به همان /confirm می‌رود.)\n * ========================================================================== */\n\nconst staticData = $getWorkflowStaticData('global');\n\nconst FALLBACK_CONFIG = {\n  publicBaseUrl: 'https://n8n.example.com',\n};\n\nconst CONFIG = staticData.config || FALLBACK_CONFIG;\n\nconst incoming = $input.first().json || {};\nconst query = incoming.query || {};\n\nconst token = String(query.token || '').trim();\nconst requested = String(query.action || '').trim().toLowerCase();\nconst action = requested === 'reject' ? 'reject' : 'approve';\n\nconst record = token && staticData.drafts ? staticData.drafts[token] : null;\n\nfunction escapeHtml(value) {\n  return String(value)\n    .replace(/&/g, '&amp;')\n    .replace(/</g, '&lt;')\n    .replace(/>/g, '&gt;')\n    .replace(/\"/g, '&quot;');\n}\n\nconst STATUS_LABELS = {\n  pending: 'در انتظار تأیید',\n  publishing: 'در حال انتشار',\n  published: 'منتشر شده',\n  partially_published: 'انتشار نیمه‌کاره',\n  rejected: 'رد شده',\n  expired: 'مهلت تمام شده',\n};\n\nconst base = String(CONFIG.publicBaseUrl || '').replace(/\\/$/, '');\nconst confirmUrl =\n  base +\n  '/webhook/article-agent/confirm?token=' +\n  encodeURIComponent(token) +\n  '&action=' +\n  action;\n\nlet heading = 'تأیید انتشار مقاله';\nlet content = '';\n\nif (!token) {\n  heading = 'لینک نامعتبر';\n  content = '<p>این لینک توکن تأیید ندارد. لطفاً از لینک داخل ایمیل استفاده کنید.</p>';\n} else if (!record) {\n  heading = 'لینک نامعتبر';\n  content =\n    '<p>این لینک معتبر نیست، یا پیش‌نویس مربوط به آن پاک شده است.</p>';\n} else if (record.status !== 'pending' && record.status !== 'partially_published') {\n  // وضعیت‌های پایانی: اینجا هیچ دکمه‌ای نشان نمی‌دهیم تا کلیک گمراه‌کننده نباشد.\n  const label = STATUS_LABELS[record.status] || record.status;\n  heading = 'این مقاله دیگر در انتظار تأیید نیست';\n  content =\n    '<p>وضعیت فعلی این مقاله: <strong>' +\n    escapeHtml(label) +\n    '</strong></p>' +\n    (record.draft && record.draft.title_fa\n      ? '<p style=\"color:#666\">عنوان: ' + escapeHtml(record.draft.title_fa) + '</p>'\n      : '');\n} else {\n  const articleTitle = record.draft && record.draft.title_fa ? record.draft.title_fa : '';\n  heading = action === 'reject' ? 'رد این مقاله' : 'تأیید و انتشار این مقاله';\n  const buttonLabel =\n    action === 'reject' ? 'بله، این مقاله را رد کن' : 'بله، تأیید و انتشار';\n  const buttonColor = action === 'reject' ? '#c53030' : '#1f9d55';\n\n  content =\n    (articleTitle\n      ? '<p style=\"margin:0 0 6px;\">عنوان: <strong>' + escapeHtml(articleTitle) + '</strong></p>'\n      : '') +\n    '<p style=\"color:#666;margin:0 0 24px;\">' +\n    (action === 'reject'\n      ? 'با کلیک روی دکمهٔ زیر، این مقاله منتشر نمی‌شود.'\n      : 'با کلیک روی دکمهٔ زیر، نسخه‌های فارسی، انگلیسی و عربی منتشر می‌شوند.') +\n    '</p>' +\n    '<p style=\"margin:0 0 20px;\"><a href=\"' +\n    escapeHtml(confirmUrl) +\n    '\" style=\"display:inline-block;padding:14px 28px;border-radius:8px;background:' +\n    buttonColor +\n    ';color:#ffffff;text-decoration:none;font-weight:bold;font-size:16px;\">' +\n    buttonLabel +\n    '</a></p>' +\n    '<p style=\"color:#999;font-size:13px;\">تا وقتی روی دکمه کلیک نکنید، هیچ چیزی روی سایت تغییر نمی‌کند. ' +\n    'این صفحه فقط برای مطمئن‌شدن از تصمیم شماست و باز شدن خودکار آن توسط برنامه‌های بررسی لینک، مقاله را منتشر نمی‌کند.</p>';\n}\n\nconst html =\n  '<!doctype html><html lang=\"fa\" dir=\"rtl\"><head><meta charset=\"utf-8\">' +\n  '<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">' +\n  '<meta name=\"robots\" content=\"noindex,nofollow\">' +\n  '<title>' +\n  escapeHtml(heading) +\n  '</title></head>' +\n  '<body style=\"font-family:Tahoma,Arial,sans-serif;line-height:2;color:#222;padding:40px 20px;text-align:center\">' +\n  '<div style=\"max-width:520px;margin:0 auto\">' +\n  '<h2 style=\"margin:0 0 18px\">' +\n  escapeHtml(heading) +\n  '</h2>' +\n  content +\n  '</div></body></html>';\n\nreturn [{ json: { config: CONFIG, token: token, action: action, html: html } }];\n"
+      },
+      "id": "f928419c-1d60-563e-9cc2-bfb452731ae6",
+      "name": "Code · Build confirmation page",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        320
+      ],
+      "notes": "صفحهٔ تأیید دو مرحله‌ای؛ محافظت از اسکنرهای امنیتی ایمیل که لینک‌ها را خودکار باز می‌کنند",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ $json.html }}",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "text/html; charset=utf-8"
+              }
+            ]
+          }
+        }
+      },
+      "id": "74119a38-3482-5d01-99b4-bdeac227cb33",
+      "name": "Webhook · Response (confirm page)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        440,
+        320
+      ],
+      "notes": "صفحهٔ تأییدی که کارفرما بعد از کلیک روی لینک ایمیل می‌بیند",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "article-agent/confirm",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "d3b7096a-1e7a-534e-bf06-15a332048cc9",
+      "name": "Webhook · Confirm",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        540
+      ],
+      "webhookId": "article-agent-confirm",
+      "notes": "کار واقعی اینجا انجام می‌شود؛ فقط از دکمهٔ صفحهٔ تأیید فراخوانی می‌شود.",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/* =============================================================================\n * گام ۵ — خواندن تصمیم کارفرما از لینک ایمیل\n *\n * ماشین وضعیت پیش‌نویس:\n *\n *   pending ──(approve)──▶ publishing ──▶ published | partially_published\n *      │                        │\n *      │                        └─ اگر اجرا وسط کار از بین برود، قفل «publishing»\n *      │                           بعد از ۱۰ دقیقه کهنه می‌شود و تلاش دوباره آزاد است.\n *      │\n *      └──(reject)──▶ rejected\n *      └──(مهلت تمام شود)──▶ expired\n *\n * خروجی این گام یکی از این مقادیر را در فیلد decision می‌گذارد:\n *   approve  → انتشار (یا ادامهٔ انتشار ناتمام)\n *   reject   → رد\n *   already  → قبلاً انجام شده یا همین حالا در جریان است\n *   invalid  → توکن نامعتبر، منقضی یا ورودی خراب\n * ========================================================================== */\n\nconst staticData = $getWorkflowStaticData('global');\n\n// این نسخهٔ پیش‌فرض فقط برای حالتی است که فلو دستی و بدون اجرای قبلی تست شود.\nconst FALLBACK_CONFIG = {\n  adminEmail: 'you@example.com',\n  fromEmail: 'agent@example.com',\n  publicBaseUrl: 'https://n8n.example.com',\n  siteUrl: 'https://example.com',\n  wpPostsEndpoint: '/wp-json/wp/v2/posts',\n  publishStatus: 'publish',\n  multilingualPlugin: 'none',\n  languages: ['fa', 'en', 'ar'],\n  slugLanguageSuffix: { fa: '', en: '-en', ar: '-ar' },\n};\n\n// قفل انتشار: اگر اجرایی وسط انتشار از بین برود، بعد از این مدت می‌توان دوباره تلاش کرد.\nconst PUBLISHING_LEASE_MS = 10 * 60 * 1000;\n\nconst CONFIG = staticData.config || FALLBACK_CONFIG;\n\nconst incoming = $input.first().json || {};\n// هم درخواست GET (query در آدرس) و هم فرم POST (body) پشتیبانی می‌شود.\nconst query = Object.assign({}, incoming.body || {}, incoming.query || {});\n\nconst token = String(query.token || '').trim();\nconst action = String(query.action || 'approve').trim().toLowerCase();\n\nconst drafts = staticData.drafts || {};\nconst record = drafts[token];\n\nfunction escapeHtml(value) {\n  return String(value)\n    .replace(/&/g, '&amp;')\n    .replace(/</g, '&lt;')\n    .replace(/>/g, '&gt;');\n}\n\n// ایمیل اطلاع وضعیت برای حالت‌هایی که انتشار انجام نمی‌شود:\n// رد شدن، لینک منقضی، توکن نامعتبر، کلیک دوباره یا انتشار در جریان.\nfunction respond(payload) {\n  const title = record && record.draft ? record.draft.title_fa : '';\n  const message = payload.message || '';\n\n  const html = [\n    '<div dir=\"rtl\" style=\"font-family:Tahoma,Arial,sans-serif;line-height:1.9;color:#222222;max-width:640px;\">',\n    '<h2 style=\"margin:0 0 10px;\">وضعیت مقاله</h2>',\n    title ? '<p style=\"margin:0 0 8px;\">عنوان: <strong>' + escapeHtml(title) + '</strong></p>' : '',\n    '<p style=\"margin:0 0 8px;\">' + escapeHtml(message) + '</p>',\n    '<p style=\"color:#888888;font-size:13px;\">اگر می‌خواهید مقاله منتشر شود، نسخهٔ اصلاح‌شده را دوباره برای ایجنت بفرستید.</p>',\n    '</div>',\n  ].join('\\n');\n\n  return [\n    {\n      json: Object.assign(\n        {\n          config: CONFIG,\n          token: token,\n          title: title,\n          record: record || null,\n          subject: 'وضعیت مقاله: ' + (title || 'بدون عنوان'),\n          html: html,\n        },\n        payload\n      ),\n    },\n  ];\n}\n\nif (!token) {\n  return respond({ ok: false, decision: 'invalid', message: 'توکن در لینک وجود ندارد.' });\n}\n\nif (!record) {\n  return respond({\n    ok: false,\n    decision: 'invalid',\n    message: 'این لینک معتبر نیست، یا پیش‌نویس مربوط به آن پاک شده است.',\n  });\n}\n\nif (action !== 'approve' && action !== 'reject') {\n  return respond({ ok: false, decision: 'invalid', message: 'مقدار action در لینک نامعتبر است.' });\n}\n\n// --- وضعیت‌های پایانی -------------------------------------------------------\nif (record.status === 'published') {\n  return respond({ ok: true, decision: 'already', message: 'این مقاله قبلاً منتشر شده است.' });\n}\n\nif (record.status === 'rejected') {\n  return respond({ ok: true, decision: 'already', message: 'این مقاله قبلاً رد شده است.' });\n}\n\n// بدون این بررسی، کلیک دوم روی یک لینک منقضی از فیلتر مهلت رد می‌شد\n// (چون وضعیت دیگر pending نیست) و مقاله منتشر می‌شد.\nif (record.status === 'expired') {\n  return respond({\n    ok: false,\n    decision: 'invalid',\n    message: 'مهلت این لینک تمام شده است. لطفاً درخواست تأیید را دوباره ارسال کنید.',\n  });\n}\n\n// --- مهلت لینک --------------------------------------------------------------\n// انقضا فقط تا وقتی معنا دارد که هنوز تأییدی گرفته نشده باشد. اگر کارفرما یک‌بار\n// تأیید کرده و انتشار نیمه‌کاره مانده، مهلت لینک نباید جلوی ادامهٔ کار را بگیرد.\nif (record.status === 'pending' && Date.now() > record.expiresAt) {\n  record.status = 'expired';\n  return respond({\n    ok: false,\n    decision: 'invalid',\n    message: 'مهلت این لینک تمام شده است. لطفاً درخواست تأیید را دوباره ارسال کنید.',\n  });\n}\n\n// --- قفل انتشار --------------------------------------------------------------\nif (record.status === 'publishing') {\n  const age = Date.now() - (record.publishingSince || 0);\n  if (age < PUBLISHING_LEASE_MS) {\n    return respond({\n      ok: true,\n      decision: 'already',\n      message: 'همین حالا در حال انتشار این مقاله هستیم؛ چند لحظه بعد نتیجه به ایمیل شما می‌رسد.',\n    });\n  }\n  // قفل کهنه شده است: اجرای قبلی وسط انتشار از بین رفته. اجازهٔ تلاش دوباره می‌دهیم.\n}\n\n// --- رد ---------------------------------------------------------------------\nif (action === 'reject') {\n  record.status = 'rejected';\n  record.decidedAt = record.decidedAt || Date.now();\n  record.rejectedAt = Date.now();\n  return respond({ ok: true, decision: 'reject', message: 'مقاله رد شد و روی سایت منتشر نشد.' });\n}\n\n// --- تأیید (یا ادامهٔ انتشار نیمه‌کاره) ---------------------------------------\nconst wasPartial = record.status === 'partially_published';\nrecord.status = 'publishing';\nrecord.publishingSince = Date.now();\nrecord.decidedAt = record.decidedAt || Date.now();\n\nreturn respond({\n  ok: true,\n  decision: 'approve',\n  message: wasPartial\n    ? 'ادامهٔ انتشار آغاز شد؛ فقط زبان‌هایی که قبلاً منتشر نشده بودند دوباره فرستاده می‌شوند.'\n    : 'تأیید شد؛ نسخه‌های سه‌زبانه در حال انتشار روی سایت هستند و نتیجهٔ نهایی به ایمیل شما ارسال می‌شود.',\n});\n"
+      },
+      "id": "a58e854a-40d9-58b6-b162-6a5330c79961",
+      "name": "Code · Resolve decision",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        540
+      ],
+      "notes": "بررسی توکن، انقضا، کلیک تکراری و تعیین تصمیم نهایی",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "if-approved",
+              "leftValue": "={{ $json.decision }}",
+              "rightValue": "approve",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "ed345329-04d1-5235-ad70-6f4bb941191b",
+      "name": "IF · Approved?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        440,
+        540
+      ],
+      "notes": "فقط تصمیم approve به شاخهٔ انتشار می‌رود؛ بقیه به ایمیل اطلاع وضعیت",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/* =============================================================================\n * گام ۶ — ساخت درخواست‌های انتشار (یک درخواست برای هر زبان)\n *\n * این گام عمداً «آداپتور» است: خروجی‌اش یک شیء request ساده است\n * (url / method / headers / body) و گرهٔ HTTP فقط آن را می‌فرستد.\n * برای وصل‌کردن به یک CMS اختصاصی، فقط همین گام عوض می‌شود.\n * ========================================================================== */\n\nconst staticData = $getWorkflowStaticData('global');\n\nconst FALLBACK_CONFIG = {\n  siteUrl: 'https://example.com',\n  wpPostsEndpoint: '/wp-json/wp/v2/posts',\n  publishStatus: 'publish',\n  multilingualPlugin: 'none',\n  languages: ['fa', 'en', 'ar'],\n  slugLanguageSuffix: { fa: '', en: '-en', ar: '-ar' },\n};\n\nconst CONFIG = staticData.config || FALLBACK_CONFIG;\n\nconst record = $input.first().json.record;\nif (!record || !record.draft) {\n  throw new Error('پیش‌نویس متناظر با این توکن پیدا نشد؛ انتشار متوقف شد.');\n}\n\nconst draft = record.draft;\n\nfunction slugify(value) {\n  return String(value || '')\n    .toLowerCase()\n    .replace(/[^a-z0-9\\s-]/g, '')\n    .trim()\n    .replace(/\\s+/g, '-')\n    .replace(/-+/g, '-')\n    // خط تیره در ابتدا/انتها نامک نامعتبر می‌سازد (مثلاً عنوان «!!!» یا «---»)\n    .replace(/^-+|-+$/g, '')\n    .slice(0, 60)\n    .replace(/-+$/g, '');\n}\n\nlet baseSlug = slugify(draft.slug || draft.title_en);\nif (!/^[a-z0-9][a-z0-9-]*$/.test(baseSlug)) {\n  baseSlug = 'article-' + Date.now().toString(36);\n}\n\nconst perLanguage = {\n  fa: { title: draft.title_fa, content: draft.body_fa, excerpt: draft.summary_fa },\n  en: { title: draft.title_en, content: draft.body_en, excerpt: draft.summary_en },\n  ar: { title: draft.title_ar, content: draft.body_ar, excerpt: draft.summary_ar },\n};\n\nconst endpoint = String(CONFIG.siteUrl).replace(/\\/$/, '') + (CONFIG.wpPostsEndpoint || '/wp-json/wp/v2/posts');\n\n// در تلاش دوباره پس از خطای جزئی، زبان‌هایی که قبلاً منتشر شده‌اند دوباره فرستاده\n// نمی‌شوند؛ وگرنه روی سایت پست تکراری ساخته می‌شد.\nconst alreadyPublished = Array.isArray(record.published)\n  ? record.published.map(function (item) {\n      return item.language;\n    })\n  : [];\n\nconst pendingLanguages = CONFIG.languages.filter(function (lang) {\n  return alreadyPublished.indexOf(lang) === -1;\n});\n\nif (!pendingLanguages.length) {\n  throw new Error('همهٔ زبان‌ها قبلاً منتشر شده‌اند؛ چیزی برای انتشار نمانده است.');\n}\n\nreturn pendingLanguages.map(function (lang) {\n  const parts = perLanguage[lang];\n  // هم عنوان و هم متن لازم است؛ بررسی فقط یکی از آن‌ها باعث می‌شد پست خالی\n  // روی سایت منتشر شود.\n  if (!parts || !parts.title || !parts.content) {\n    throw new Error('محتوای زبان «' + lang + '» در پیش‌نویس ناقص است (عنوان یا متن خالی).');\n  }\n\n  // نکته: نمی‌توان از `||` استفاده کرد. مقدار fa عمداً رشتهٔ خالی است تا نامک\n  // فارسی بدون پسوند بماند، ولی '' در جاوااسکریپت falsy است و `'' || '-fa'`\n  // به '-fa' می‌رسد. پس فقط undefined و null را جانشین می‌کنیم.\n  const suffixMap = CONFIG.slugLanguageSuffix || {};\n  const suffix =\n    suffixMap[lang] === undefined || suffixMap[lang] === null ? '-' + lang : suffixMap[lang];\n\n  const body = {\n    title: parts.title,\n    content: parts.content,\n    excerpt: parts.excerpt,\n    slug: baseSlug + suffix,\n    status: CONFIG.publishStatus,\n  };\n\n  // نکته: وردپرس در REST API برای tags شناسهٔ عددی می‌خواهد نه نام.\n  // اگر بستهٔ افزودنی «ساخت خودکار برچسب» فعال شود، اینجا tags ست می‌شود.\n  // body.tags = draft.tag_ids;\n\n  // در وردپرس چندزبانه، اگر Polylang نصب باشد همین یک فیلد کافی است.\n  if (CONFIG.multilingualPlugin === 'polylang') {\n    body.lang = lang;\n  }\n\n  return {\n    json: {\n      config: CONFIG,\n      language: lang,\n      token: record.token,\n      request: {\n        url: endpoint,\n        method: 'POST',\n        headers: { 'Content-Type': 'application/json' },\n        body: body,\n      },\n    },\n  };\n});\n"
+      },
+      "id": "e6ddd889-18d9-56cc-93cc-fc1f4786f05b",
+      "name": "Code · Build WP payloads",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        480
+      ],
+      "notes": "آداپتور انتشار: برای هر زبان یک درخواست HTTP می‌سازد (اینجا برای وردپرس)",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.request.url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.request.body) }}",
+        "options": {}
+      },
+      "id": "5be3c068-417e-5e12-8e82-e898bde2b7ee",
+      "name": "HTTP · Publish to site",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        480
+      ],
+      "onError": "continueRegularOutput",
+      "notes": "ورود با Application Password وردپرس. خطای یک زبان کل فلو را متوقف نمی‌کند.",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/* =============================================================================\n * گام ۷ — جمع‌بندی نتیجهٔ انتشار و ساخت ایمیل اطلاع‌رسانی\n *\n * گرهٔ HTTP برای هر زبان یک‌بار اجرا می‌شود. اینجا خروجی‌ها با درخواست‌های\n * متناظرشان جفت می‌شوند (ترتیب اجرا حفظ می‌شود) تا بدانیم کدام زبان منتشر شد.\n *\n * دو حالت را باید درست مدیریت کند:\n *   ۱. انتشار کامل → وضعیت published\n *   ۲. خطای یک زبان → وضعیت partially_published، و کلید اجازهٔ «تلاش دوباره»\n *      که در آن صورت فقط زبان‌های ناموفق دوباره فرستاده می‌شوند و فهرست\n *      انتشارهای قبلی باید حفظ (ادغام) شود، نه بازنویسی.\n * ========================================================================== */\n\nconst staticData = $getWorkflowStaticData('global');\n\nconst FALLBACK_CONFIG = {\n  adminEmail: 'you@example.com',\n  fromEmail: 'agent@example.com',\n  siteUrl: 'https://example.com',\n};\n\nconst CONFIG = staticData.config || FALLBACK_CONFIG;\n\nconst requests = $('Code · Build WP payloads').all();\nconst responses = $input.all();\n\nconst publishedNow = [];\nconst failed = [];\n\nfor (let i = 0; i < responses.length; i++) {\n  const response = responses[i].json || {};\n  const request = requests[i] ? requests[i].json : {};\n  const lang = request.language || 'lang_' + i;\n  const wanted = request.request && request.request.body ? request.request.body : {};\n\n  if (response.id) {\n    publishedNow.push({\n      language: lang,\n      id: response.id,\n      title: wanted.title || response.title || '',\n      link: response.link || '',\n      status: response.status || '',\n    });\n  } else {\n    failed.push({ language: lang, response: response });\n  }\n}\n\nconst token = requests.length && requests[0].json ? requests[0].json.token : null;\nconst record = token && staticData.drafts ? staticData.drafts[token] : null;\n\n// ادغام با انتشارهای قبلی: در تلاش دوباره، فهرست قبلی نباید از دست برود.\nconst merged =\n  record && Array.isArray(record.published) ? record.published.slice() : [];\nfor (const item of publishedNow) {\n  const existing = merged.findIndex(function (entry) {\n    return entry.language === item.language;\n  });\n  if (existing === -1) {\n    merged.push(item);\n  } else {\n    merged[existing] = item;\n  }\n}\n\nif (record) {\n  record.published = merged;\n  record.status = failed.length ? 'partially_published' : 'published';\n  record.publishedAt = Date.now();\n  if (!failed.length) {\n    record.completedAt = Date.now();\n  }\n}\n\nconst title = record && record.draft ? record.draft.title_fa : '';\n\nfunction escapeHtml(value) {\n  return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\n}\n\n// اعداد لاتین در متن فارسی ناهمخوان دیده می‌شوند.\nfunction faDigits(value) {\n  const digits = '۰۱۲۳۴۵۶۷۸۹';\n  return String(value).replace(/[0-9]/g, function (digit) {\n    return digits[Number(digit)];\n  });\n}\n\nconst rows = merged\n  .map(function (item) {\n    const link = item.link\n      ? '<a href=\"' + item.link + '\">' + escapeHtml(item.link) + '</a>'\n      : '(بدون لینک)';\n    return '<li>' + String(item.language).toUpperCase() + ' — شناسهٔ ' + item.id + ' — ' + link + '</li>';\n  })\n  .join('');\n\nconst subject = failed.length\n  ? 'انتشار مقاله با خطا مواجه شد: ' + title\n  : 'مقاله منتشر شد: ' + title;\n\nconst html = [\n  '<div dir=\"rtl\" style=\"font-family:Tahoma,Arial,sans-serif;line-height:1.9;color:#222222;max-width:640px;\">',\n  failed.length\n    ? '<h2 style=\"margin:0 0 10px;color:#c53030;\">انتشار کامل نشد</h2>'\n    : '<h2 style=\"margin:0 0 10px;color:#1f9d55;\">مقاله منتشر شد</h2>',\n  '<p style=\"margin:0 0 12px;\">عنوان: <strong>' + escapeHtml(title) + '</strong></p>',\n  '<p style=\"margin:0 0 12px;\">در این اجرا ' +\n    faDigits(publishedNow.length) +\n    ' زبان منتشر شد؛ در مجموع ' +\n    faDigits(merged.length) +\n    ' زبان روی سایت منتشر است.</p>',\n  merged.length ? '<ul style=\"margin:0 0 12px;\">' + rows + '</ul>' : '',\n  failed.length\n    ? '<p style=\"color:#c53030;\">انتشار این زبان‌ها ناموفق بود: ' +\n      escapeHtml(\n        failed\n          .map(function (entry) {\n            return entry.language;\n          })\n          .join(', ')\n      ) +\n      '</p><p style=\"color:#666666;\">می‌توانید روی همان لینک تأیید دوباره کلیک کنید؛ فقط زبان‌های ناموفق دوباره فرستاده می‌شوند و پست‌های موجود دست نمی‌خورند.</p>'\n    : '',\n  '</div>',\n].join('\\n');\n\nreturn [\n  {\n    json: {\n      config: CONFIG,\n      token: token,\n      subject: subject,\n      html: html,\n      published: merged,\n      publishedNow: publishedNow,\n      failed: failed,\n      message: failed.length\n        ? 'انتشار کامل نشد؛ برای ' + faDigits(failed.length) + ' زبان خطا داشتیم. جزئیات به ایمیل شما ارسال شد.'\n        : 'مقاله با موفقیت در ' + faDigits(merged.length) + ' زبان منتشر شد.',\n    },\n  },\n];\n"
+      },
+      "id": "8a7553e4-7493-5640-b944-882908b12828",
+      "name": "Code · Collect results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        480
+      ],
+      "notes": "جمع‌بندی نتیجهٔ هر زبان، ثبت وضعیت نهایی و ساخت ایمیل اطلاع‌رسانی",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $json.config.fromEmail }}",
+        "toEmail": "={{ $json.config.adminEmail }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "html",
+        "html": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "1f234943-19d7-513f-a827-10681f92efc4",
+      "name": "Email · Published notice",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1320,
+        420
+      ],
+      "notes": "گزارش انتشار با لینک مقاله‌های منتشرشده",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $json.config.fromEmail }}",
+        "toEmail": "={{ $json.config.adminEmail }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "html",
+        "html": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "cc6e58be-135e-5eb7-b710-020c28a4eb4b",
+      "name": "Email · Decision notice",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        660,
+        700
+      ],
+      "notes": "اطلاع وضعیت برای رد، لینک منقضی یا کلیک تکراری",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "=<!doctype html><html lang=\"fa\" dir=\"rtl\"><head><meta charset=\"utf-8\"><title>وضعیت انتشار مقاله</title></head><body style=\"font-family:Tahoma,Arial,sans-serif;padding:48px;text-align:center;line-height:2\"><h2 style=\"margin:0 0 12px\">انجام شد</h2><p style=\"color:#555\">{{ $('Code · Resolve decision').first().json.message }}</p><p style=\"color:#999;font-size:13px\">جزئیات در ایمیل شما ارسال شد. این صفحه را می‌توانید ببندید.</p></body></html>",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "text/html; charset=utf-8"
+              }
+            ]
+          }
+        }
+      },
+      "id": "e02d05c9-777a-5ad4-bcc8-687f52f9ec4f",
+      "name": "Webhook · Response (decision)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1540,
+        540
+      ],
+      "notes": "صفحهٔ سادهٔ تأیید برای کارفرما پس از کلیک روی لینک",
+      "notesInFlow": false
+    },
+    {
+      "parameters": {
+        "content": "## ۱) دریافت مقاله و ساخت پیش‌نویس\n\nPOST `/webhook/article-agent/submit` با بدنهٔ `{ title, content, source_url, image_url, category }`\n\nخلاصه‌سازی و ترجمه به انگلیسی و عربی انجام می‌شود و پیش‌نویس با توکن یک‌بارمصرف ذخیره می‌شود.\n\nهمهٔ تنظیمات (مدل، ایمیل، آدرس سایت، مهلت توکن) در گرهٔ **Code · Validate input** بالای فایل است.",
+        "height": 330,
+        "width": 1800,
+        "color": 4
+      },
+      "id": "af9784ff-e94e-55b3-b7d4-a9002dd15374",
+      "name": "Sticky · Stage 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        -180
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## ۲) تأیید کارفرما و انتشار\n\nلینک داخل ایمیل **اول فقط صفحهٔ تأیید را باز می‌کند**؛ انتشار فقط با دکمهٔ همان صفحه انجام می‌شود. دلیلش این است که اسکنرهای امنیتی ایمیل (مثل Safe Links) لینک‌ها را خودشان باز می‌کنند و نباید مقاله را بدون کلیک کارفرما منتشر کنند.\n\nبعد از تأیید، برای هر زبان یک پست ساخته می‌شود و نتیجه به ایمیل کارفرما گزارش می‌شود.\n\nتوکن یک‌بارمصرف است: کلیک دوباره مقاله را تکراری منتشر نمی‌کند؛ و اگر انتشار نیمه‌کاره بماند، دوباره فقط زبان جامانده فرستاده می‌شود.",
+        "height": 720,
+        "width": 1800,
+        "color": 5
+      },
+      "id": "8474ddac-5f99-5553-be18-6d7beca6f36f",
+      "name": "Sticky · Stage 2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## برای راه‌اندازی سه Credential لازم است\n\n**۱. Header Auth** برای مدل زبانی\nName: `Authorization`\nValue: `Bearer <API_KEY>`\n\n**۲. Basic Auth** برای وردپرس\nUsername: نام کاربری وردپرس\nValue: Application Password ساخته‌شده در پروفایل کاربر\n\n**۳. SMTP** برای ارسال ایمیل\n\nپس از افزودن Credentialها، فلو را **Active** کنید؛ حافظهٔ توکن‌ها فقط در حالت Active پایدار می‌ماند.",
+        "height": 780,
+        "width": 440,
+        "color": 6
+      },
+      "id": "f61586cd-c80f-5035-8a23-7a8944e1d337",
+      "name": "Sticky · Setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1760,
+        -180
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook · Article in": {
+      "main": [
+        [
+          {
+            "node": "Code · Validate input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code · Validate input": {
+      "main": [
+        [
+          {
+            "node": "Code · Build prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code · Build prompt": {
+      "main": [
+        [
+          {
+            "node": "HTTP · LLM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP · LLM": {
+      "main": [
+        [
+          {
+            "node": "Code · Parse LLM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code · Parse LLM": {
+      "main": [
+        [
+          {
+            "node": "Code · Build approval email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code · Build approval email": {
+      "main": [
+        [
+          {
+            "node": "Email · Send approval request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email · Send approval request": {
+      "main": [
+        [
+          {
+            "node": "Webhook · Response (submit)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook · Decision": {
+      "main": [
+        [
+          {
+            "node": "Code · Build confirmation page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code · Build confirmation page": {
+      "main": [
+        [
+          {
+            "node": "Webhook · Response (confirm page)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook · Confirm": {
+      "main": [
+        [
+          {
+            "node": "Code · Resolve decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code · Resolve decision": {
+      "main": [
+        [
+          {
+            "node": "IF · Approved?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF · Approved?": {
+      "main": [
+        [
+          {
+            "node": "Code · Build WP payloads",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Email · Decision notice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code · Build WP payloads": {
+      "main": [
+        [
+          {
+            "node": "HTTP · Publish to site",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP · Publish to site": {
+      "main": [
+        [
+          {
+            "node": "Code · Collect results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code · Collect results": {
+      "main": [
+        [
+          {
+            "node": "Email · Published notice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email · Published notice": {
+      "main": [
+        [
+          {
+            "node": "Webhook · Response (decision)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email · Decision notice": {
+      "main": [
+        [
+          {
+            "node": "Webhook · Response (decision)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "tags": []
+}
